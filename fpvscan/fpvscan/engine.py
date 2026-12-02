@@ -702,6 +702,15 @@ class Engine:
             # явний брак, а не коректні поля коротшого стандарту.
             min_lines = int(vcfg.get("min_lines", 200))
             if frame.lines < min_lines:
+                # decode() already treated this as a tracking hit (lost=0,
+                # abs_t0 advanced). The 1.7-field track window is not
+                # genlocked, so vsync often lands late and we get 40–190
+                # lines — below this gate. If we only drop the frame,
+                # lost stays 0, n stays n_track, and LOCK never falls
+                # back to the 80 ms capture: the picture freezes while
+                # the console still says LOCK.
+                if self._lock_state is not None:
+                    self._lock_state.lost += 1
                 frame = None
  
         if frame is not None:
