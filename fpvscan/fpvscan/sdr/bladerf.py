@@ -587,6 +587,10 @@ class BladeRF(SdrSource):
         _ck(rc, "sync_rx")
         if self.use_meta and (meta.status & META_STATUS_OVERRUN):
             self.overflows += 1
+            # actual_count is the defined prefix; the rest of reused
+            # `_raw` is leftover from the previous sync_rx. We still
+            # convert the full request — stale IQ lands in the LOCK
+            # ring as if contiguous (genlock jump, mixed recording).
 
         raw = self._raw[:need]
         # Контроль насичення АЦП. Обрізаний сигнал у спектрі виглядає

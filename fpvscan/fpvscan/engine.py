@@ -6,10 +6,10 @@
   SWEEP   — суцільний прохід 400 МГц … 6 ГГц кроками по смузі
             дискретизації. На кожному кроці — спектр, пошук зайнятих
             ділянок, груба відсіювання за шириною смуги.
-  INSPECT — кандидат демодулюється на 2–3 мс і перевіряється на
-            рядкову частоту. Це відсіює Wi-Fi, LTE та завади.
-  LOCK    — утримання каналу: періодичні захоплення, декодування
-            кадрів, віддача картинки в веб.
+  INSPECT — окреме захоплення inspect_ms (типово 25 мс) і перевірка
+            рядкової частоти. Це відсіює Wi-Fi, LTE та завади.
+  LOCK    — утримання каналу: нитка читання IQ у кільцевий буфер,
+            знімки, декодування кадрів, віддача картинки в веб.
  
 Уся важка арифметика — в цій нитці, asyncio її не блокує.
 """
@@ -702,6 +702,9 @@ class Engine:
             # явний брак, а не коректні поля коротшого стандарту.
             min_lines = int(vcfg.get("min_lines", 200))
             if frame.lines < min_lines:
+                # decode() already reset lost=0 on this short field.
+                # Dropping here without incrementing lost keeps n_track
+                # forever: LOCK stays up with a frozen/blank picture.
                 frame = None
  
         if frame is not None:
