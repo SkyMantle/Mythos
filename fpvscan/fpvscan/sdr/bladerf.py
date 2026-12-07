@@ -48,6 +48,29 @@ RETUNE_NOW = 0
 META_FLAG_RX_NOW = 1 << 31
 META_STATUS_OVERRUN = 1 << 0
 
+
+def valid_rx_samples(requested: int, use_meta: bool,
+                     status: int, actual_count: int) -> int:
+    """How many IQ samples in the sync_rx buffer are defined.
+
+    With SC16_Q11_META, a USB overrun sets META_STATUS_OVERRUN and
+    actual_count to the contiguous prefix that arrived. libbladeRF
+    leaves the rest of the caller buffer undefined — and this driver
+    reuses `_raw`, so that tail is leftover samples from the previous
+    read. Treating them as new IQ makes LOCK genlock jump and mixes an
+    old field into the recording.
+    """
+    n = int(requested)
+    if n <= 0:
+        return 0
+    if use_meta and (int(status) & META_STATUS_OVERRUN):
+        got = int(actual_count)
+        if got <= 0:
+            return 0
+        return min(n, got)
+    return n
+
+
 SC16_SCALE = 2048.0     # Q11: 12-бітний АЦП у форматі int16
 
 # Розмір struct bladerf_quick_tune відрізняється між поколіннями плат
@@ -585,10 +608,18 @@ class BladeRF(SdrSource):
                 self._dev, self._raw.ctypes.data_as(C.c_void_p), n,
                 C.byref(meta) if self.use_meta else None, self.timeout_ms)
         _ck(rc, "sync_rx")
+        n_valid = valid_rx_samples(
+            n, self.use_meta, int(meta.status), int(meta.actual_count))
         if self.use_meta and (meta.status & META_STATUS_OVERRUN):
             self.overflows += 1
+        if n_valid <= 0:
+            # RX_NOW can return immediately on overrun; do not spin the
+            # LOCK reader at memory speed on an empty prefix.
+            self.clip_frac = 0.0
+            time.sleep(0.001)
+            return np.zeros(0, dtype=np.complex64)
 
-        raw = self._raw[:need]
+        raw = self._raw[: 2 * n_valid]
         # Контроль насичення АЦП. Обрізаний сигнал у спектрі виглядає
         # нормально, а на виході дискримінатора дає сміття замість
         # відео — тому міряємо це на кожному читанні.
