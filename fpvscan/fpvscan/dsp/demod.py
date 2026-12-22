@@ -179,12 +179,20 @@ def classify_video(base: np.ndarray, fs: float,
         if len(win) and 10 * np.log10(win.max() / bg) > 6:
             harm += 1
 
-    conf = min(1.0, max(0.0, (prominence_db - 8) / 20)) * (0.6 + 0.2 * harm)
     std = "?"
     if abs(peak_f - LINE_PAL) < tol_hz:
         std = "PAL"
     elif abs(peak_f - LINE_NTSC) < tol_hz:
         std = "NTSC"
+
+    # Гармоніки обов'язкові: одиночний пік дає будь-яка вузька завада,
+    # а гребінець із кратних частот — тільки рядкова розгортка. Ця
+    # перевірка стояла після `return` і ніколи не виконувалась, тож
+    # INSPECT приймав тон 15.6 кГц без гребінця як PAL/NTSC.
+    if harm < 1:
+        return VideoScore(
+            False, peak_f, std, 0.0, round(prominence_db, 1), harm,
+            "немає гармонік рядкової — одиночний пік, не розгортка")
 
     conf = min(1.0, max(0.0,
                (prominence_db - min_prominence_db) / 18)) * (0.6 + 0.2 * harm)
@@ -197,11 +205,3 @@ def classify_video(base: np.ndarray, fs: float,
                 f"гармонік {harm}, стандарт {std}")
     return VideoScore(conf > min_conf, peak_f, std, round(conf, 2),
                     round(prominence_db, 1), harm, reason)
-
-    # Гармоніки теж обов'язкові: одиночний пік дає будь-яка вузька
-    # завада, а гребінець із кратних частот - тільки розгортка.
-    if harm < 1:
-        return VideoScore(False, peak_f, std, 0.0)
-
-    conf = min(1.0, max(0.0, (prominence_db - 12) / 18)) * (0.7 + 0.15 * harm)
-    return VideoScore(conf > 0.5, peak_f, std, round(conf, 2))
