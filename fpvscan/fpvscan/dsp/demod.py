@@ -4,8 +4,9 @@
 доводить — так само виглядає Wi-Fi, LTE чи стрибуча завада. А от
 рядкова розгортка дає у демодульованому сигналі дуже вузьку
 спектральну лінію на 15 625 Гц (PAL) або 15 734 Гц (NTSC) з
-десятками гармонік. Саме її ми й шукаємо: це майже безпомилкова
-ознака аналогового композитного відео.
+десятками гармонік. Саме її ми й шукаємо. Відсік «нема гребінця»
+(`harm < 1`) у `classify_video` стоїть після `return` і не
+виконується: гучний одиночний тон ~15.6 кГц проходить як PAL.
 """
 from __future__ import annotations
 from dataclasses import dataclass
@@ -195,6 +196,8 @@ def classify_video(base: np.ndarray, fs: float,
     if conf <= min_conf:
         reason = (f"впевненість {conf:.2f}: підйом {prominence_db:.1f} дБ, "
                 f"гармонік {harm}, стандарт {std}")
+    # Гармоніки рахуються вище, але відсік harm<1 нижче — мертвий код.
+    # Гучний тон ~15.6 кГц без гребінця все одно може дати is_video.
     return VideoScore(conf > min_conf, peak_f, std, round(conf, 2),
                     round(prominence_db, 1), harm, reason)
 

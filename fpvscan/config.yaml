@@ -13,6 +13,8 @@ sdr:
   settle_us: 500 # час установлення ФАПЧ після перебудови
   # driver: file
   # path: caps/vtx.cf32
+  # factory не передає FileSource.realtime — LOCK на файлі йде зі швидкістю RAM;
+  # на EOF хвіст викидається (спочатку _pos=0, потім зріз).
   bias_tee_gain_offset_db: 15
 
 scan:
@@ -31,7 +33,9 @@ scan:
   confirm_hits: 2
   line_tol_hz: 150.0 # допуск рядкової частоти від номіналу PAL/NTSC
   line_prominence_db: 8.0 # наскільки лінія має бути вища за фон
-  min_confidence: 0.45 # поріг ухвалення
+  min_confidence: 0.45 # поріг ухвалення. classify_video рахує 2/3
+  # гармоніки, але відсік harm<1 зараз після return і не працює:
+  # гучний тон ~15.6 кГц може пройти як PAL і забрати auto_peek.
   debug_candidates: false
   auto_peek: true # автоматично зазирати на щойно знайдений канал
   auto_peek_secs: 5 # скільки секунд показувати
@@ -48,7 +52,7 @@ video:
   afc_gain: 0.5 # частка похибки, що виправляється за крок
   afc_limit_hz: 20.0e+6 # межа поправки
   afc_deadband_hz: 100.0e+3 # нижче цієї похибки не смикаємось
-  capture_ms: 80 # скільки ефіру беремо на один кадр
+  capture_ms: 80 # знімок з IQ-кільця на один кадр (не 120; не JPEG)
   stream_quality: 60 # якість WebP для потоку в браузер
   rec_fps: 24 # частота кадрів у файлі
   rec_height: 288 # висота запису; менше = менший файл
