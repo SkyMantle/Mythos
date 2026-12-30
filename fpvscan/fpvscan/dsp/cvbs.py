@@ -178,8 +178,12 @@ def _attempt(v: np.ndarray, fs: float, width: int, max_lines: int,
         return 0.0, None, None
 
     d = np.diff(edges).astype(np.float64)
-    # орієнтир — найдовший поширений інтервал (півкадрові імпульси коротші)
-    med = float(np.median(d[d > np.percentile(d, 40)]))
+    # орієнтир — найдовший поширений інтервал (півкадрові імпульси коротші).
+    # `>=`, не `>`: при PAL на fs=35e6/3 період рядка = 746⅔ відліку, тож
+    # більшість інтервалів — 747, і 40-й перцентиль ЛЯГАЄ на моду. Строге
+    # `>` тоді лишає порожній масив, median→NaN, сліпий decode ніколи не
+    # засіває DecodeState, LOCK стоїть без картинки.
+    med = float(np.median(d[d >= np.percentile(d, 40)]))
     keep = (d > med * 0.8) & (d < med * 1.2)
     score = float(keep.mean())
     if keep.sum() < 12:
