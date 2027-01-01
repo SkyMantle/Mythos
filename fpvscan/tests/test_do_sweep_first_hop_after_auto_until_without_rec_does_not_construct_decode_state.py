@@ -1,0 +1,355 @@
+"""First sweep hop after timed auto-peek expiry with no roll must not construct a cvbs.DecodeState."""
+from __future__ import annotations
+
+import threading
+import time
+from queue import Empty
+
+import numpy as np
+
+from fpvscan.dsp.cvbs import DecodeState as _OrigDecodeState
+from fpvscan.iqbuffer import IQRingBuffer as _OrigRing
+from tests.helpers import MockSource, make_engine
+
+_OrigEvent = threading.Event
+
+
+class _CapturingThread:
+    """Records constructor kwargs; start() must not run USB."""
+
+    def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+        self.target = target
+        self.args = args
+        self.kwargs = kwargs or {}
+        self.daemon = daemon
+        self.started = 0
+        self.join_calls: list = []
+
+    def start(self):
+        self.started += 1
+
+    def join(self, timeout=None):
+        self.join_calls.append(timeout)
+
+
+class _Src(MockSource):
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.set_gain_calls = 0
+        self.set_bias_tee_calls = 0
+        self.set_center_freq_calls = 0
+        self.close_calls = 0
+        self.open_calls = 0
+        self.retune_n: list[int] = []
+        self.retune_hz: list[float] = []
+        self.read_calls = 0
+        self.read_n: list[int] = []
+        self.set_sample_rate_hz: list[float] = []
+
+    def open(self):
+        self.open_calls += 1
+        super().open()
+
+    def close(self):
+        self.close_calls += 1
+        super().close()
+
+    def set_gain(self, db):
+        self.set_gain_calls += 1
+        super().set_gain(db)
+
+    def set_bias_tee(self, on):
+        self.set_bias_tee_calls += 1
+        return super().set_bias_tee(on)
+
+    def set_center_freq(self, hz):
+        self.set_center_freq_calls += 1
+        super().set_center_freq(hz)
+
+    def set_sample_rate(self, hz):
+        self.set_sample_rate_hz.append(float(hz))
+        super().set_sample_rate(hz)
+
+    def read(self, n: int):
+        self.read_calls += 1
+        self.read_n.append(int(n))
+        return super().read(n)
+
+    def retune_and_read(self, hz: float, n: int):
+        self.retune_n.append(int(n))
+        self.retune_hz.append(float(hz))
+        return super().retune_and_read(hz, n)
+
+
+def _notice_texts(eng) -> list[str]:
+    out = []
+    while True:
+        try:
+            ev = eng.events.get_nowait()
+        except Empty:
+            break
+        if ev.get("type") == "notice":
+            out.append((ev.get("data") or {}).get("text", ""))
+    return out
+
+
+def _one_hop_plan(eng) -> list[float]:
+    """One 5.8 GHz hop so `_do_sweep` is the first hop after auto-until."""
+    scan = eng.cfg["scan"]
+    scan["start_hz"] = 5800e6
+    scan["stop_hz"] = 5818e6
+    scan["priority_bands"] = False
+    scan["fft_size"] = 256
+    scan["averages"] = 1
+    scan["auto_peek"] = False
+    return eng._sweep_plan()
+
+
+def test_do_sweep_first_hop_after_auto_until_without_rec_does_not_construct_decode_state(
+        monkeypatch):
+    """Sweep command *does* `_stop_reader()` then `_rec_stop`.
+    Auto-until *does* `_stop_reader` then mode=SWEEP and
+    does NOT construct a cvbs.DecodeState. `_do_sweep`
+    first hop after timed auto-peek expiry *does*
+    `_grab` / `retune_and_read` (mode already SWEEP,
+    leftover handle still live, leftover `_ring is
+    None`, leftover `_lock_n==1`). Sweep command /
+    lock / rec_stop / USB-err / 1 Hz / want-changed /
+    ring-None / AFC / auto-until / first-hop no-close /
+    first-hop no-open / first-hop no-rec-stop /
+    first-hop no-rec-start / first-hop no-stop-reader
+    / first-hop no-start-reader / first-hop no-thread-
+    start / first-hop no-thread-ctor / first-hop no-
+    event-ctor already pin no `src.close` / `src.open`
+    / `_rec_stop` / `_rec_start` / `_stop_reader` /
+    `_start_reader` / `Thread.start` / `Thread()` /
+    `Event()`. The leftover-rec sibling of this suite
+    already pins no DecodeState() *after* that first
+    hop. The missing half: the same hop with `_rec is
+    None` must not construct a `cvbs.DecodeState` either.
+    A leftover `self._lock_state = cvbs.DecodeState()`
+    (copy-paste from `_start_reader` that constructs
+    Event then ring then Thread then DecodeState because leftover
+    `_ring is None`, or gated on `_rec is None` next to
+    leftover `lock_target is None` / leftover auto-until
+    / leftover `_ring is None`) would pass the leftover-
+    rec sibling, #157 (`start_reader_calls == []`),
+    #158 (`thread_starts_after == 0`), #160
+    (`thread_ctors_after == 0`), and #163
+    (`ring_ctors_after == 0`) and still reset PAL/NTSC tracking on a peek-expiry that
+    had nothing extra to construct, or hide a live leftover
+    `_lock_state` from the next LOCK. Leftover full
+    `_start_reader()` *does* Event then IQRingBuffer
+    then Thread then DecodeState — this suite wraps `_start_reader` so a
+    copy-paste of the full method would fail here. The
+    hop still looks primed (`retune_calls==2`,
+    `_lock_n==1`). Sweep-click never enters this
+    `_do_sweep` with leftover `_acc is None` (auto-until
+    wipes it; Sweep command does not, #22). Direct
+    `_do_lock` auto-until Sweep then `_do_sweep` with no
+    recording. Src fs already matches `scan.sample_rate`
+    so the 1 Hz restart does not fire. Occupancy / decode
+    stay out (zeros, no inspect). Freeze the IQ thread.
+    Wrap DecodeState constructor *after* auto-until so
+    leftover-instead-of-grab is visible
+    (`decode_state_ctors_after == 0`; leftover
+    `_lock_state` identity kept). Wrap IQRingBuffer
+    constructor *after* auto-until so leftover-instead-of-
+    grab is visible (`ring_ctors_after == 0`). Wrap Event constructor
+    *after* auto-until so leftover-instead-of-grab is
+    visible (`event_ctors_after == 0`). Wrap Thread
+    constructor *after* auto-until so leftover-instead-
+    of-grab is visible (`thread_ctors_after == 0`). Wrap
+    `_start_reader` so leftover-instead-of-grab is
+    visible (`start_reader_calls == []`). Wrap
+    `_stop_reader` *after* auto-until's join so a leftover
+    full `_start_reader()` cannot hide behind Engine
+    `_stop_reader` being a no-op join. First hop *does*
+    `retune_and_read`. Did not pin join timeout=2 (#10).
+    File pacing (#102) is not pinned. Engine.stop() vs
+    ffmpeg finalize (#109) is not pinned. Did not pin
+    leftover `_reader_err` after Sweep (#84).
+    """
+    monkeypatch.setattr("fpvscan.engine.threading.Thread", _CapturingThread)
+    fs = 20e6
+    src = _Src(fs=fs)
+    src.open()
+    src.gain = 15.0
+    src.bias = True
+    eng = make_engine(src, capture_ms=5, ring_seconds=0.5, idle_ms=0,
+                      afc=False)
+    leftover_acc = np.ones((2, 2), dtype=np.float32)
+    ten_ms = max(2048, int(fs * 0.01))
+    field = int(fs * 0.005)
+    start_reader_calls: list = []
+    stop_reader_calls: list = []
+    thread_ctors_after: list = []
+    thread_starts_after: list = []
+    event_ctors_after: list = []
+    ring_ctors_after: list = []
+    decode_state_ctors_after: list = []
+
+    try:
+        eng.state.mode = "LOCK"
+        eng.state.lock_target = 5800e6
+        eng.state.auto = True
+        eng.state.auto_until = time.time() - 1.0
+        eng._start_reader(5800e6, fs, 0.5)
+        leftover_th = eng._reader_thread
+        dump = eng._ring
+        ev = eng._reader_stop
+        assert leftover_th is not None
+        assert dump is not None
+        assert dump.filled == ten_ms
+        assert dump.filled >= field
+        assert eng._rec is None
+        assert src.opened is True
+        assert src.close_calls == 0
+        assert src.open_calls == 1
+        assert src.retune_calls == 1
+        assert src.sample_rate == fs
+        assert abs(src.sample_rate - fs) <= 1.0
+        assert eng._lock_tuned == 5800e6
+        eng._acc = leftover_acc
+        eng._afc = 1e6
+        eng._do_lock()
+        assert eng.state.mode == "SWEEP"
+        assert eng.state.lock_target is None
+        assert eng.state.auto is False
+        assert eng._acc is None
+        assert eng._afc == 0.0
+        assert eng._reader_thread is None
+        assert eng._ring is None
+        assert leftover_th.join_calls != []
+        assert leftover_th.started == 1
+        assert ev.is_set()
+        assert eng._reader_stop is ev
+        leftover_state = eng._lock_state
+        leftover_dec = eng._lock_dec
+        assert leftover_state is not None
+        assert leftover_dec is not None
+        assert eng._lock_tuned == 5800e6
+        assert eng._lock_n == 1
+        assert eng._rec is None
+        assert src.opened is True
+        assert src.close_calls == 0
+        assert src.open_calls == 1
+        assert src.retune_calls == 1
+        plan = _one_hop_plan(eng)
+        assert plan == [5810e6]
+        need = int(eng.cfg["scan"]["fft_size"]) * int(eng.cfg["scan"]["averages"])
+        start_reader_calls = []
+        stop_reader_calls = []
+        thread_ctors_after = []
+        thread_starts_after = []
+        event_ctors_after = []
+        ring_ctors_after = []
+        decode_state_ctors_after = []
+        joins_before = list(leftover_th.join_calls)
+        orig_start_reader = eng._start_reader
+        orig_stop_reader = eng._stop_reader
+
+        class _AfterThread(_CapturingThread):
+            def __init__(self, *a, **k):
+                thread_ctors_after.append(self)
+                super().__init__(*a, **k)
+
+            def start(self):
+                thread_starts_after.append(self)
+                return super().start()
+
+        class _AfterEvent(_OrigEvent):
+            def __init__(self):
+                event_ctors_after.append(self)
+                super().__init__()
+
+        class _AfterRing(_OrigRing):
+            def __init__(self, *a, **k):
+                ring_ctors_after.append(self)
+                super().__init__(*a, **k)
+
+        class _AfterDecodeState(_OrigDecodeState):
+            def __init__(self, *a, **k):
+                decode_state_ctors_after.append(self)
+                super().__init__(*a, **k)
+
+        monkeypatch.setattr("fpvscan.engine.threading.Thread", _AfterThread)
+        monkeypatch.setattr("fpvscan.engine.threading.Event", _AfterEvent)
+        monkeypatch.setattr("fpvscan.engine.IQRingBuffer", _AfterRing)
+        monkeypatch.setattr("fpvscan.engine.cvbs.DecodeState", _AfterDecodeState)
+
+        def _start_reader(*a, **k):
+            start_reader_calls.append((a, k))
+            return orig_start_reader(*a, **k)
+
+        def _stop_reader(*a, **k):
+            stop_reader_calls.append((a, k))
+            return orig_stop_reader(*a, **k)
+
+        eng._start_reader = _start_reader
+        eng._stop_reader = _stop_reader
+        try:
+            eng._do_sweep()
+            assert decode_state_ctors_after == []
+            assert ring_ctors_after == []
+            assert event_ctors_after == []
+            assert thread_ctors_after == []
+            assert thread_starts_after == []
+            assert leftover_th.started == 1
+            assert start_reader_calls == []
+            assert stop_reader_calls == []
+            assert leftover_th.join_calls == joins_before
+            assert eng._reader_stop is ev
+            assert ev.is_set()
+            assert eng._rec is None
+            assert eng.state.mode == "SWEEP"
+            assert eng.state.lock_target is None
+            assert eng.state.auto is False
+            assert eng._acc is None
+            assert eng._afc == 0.0
+            assert eng._reader_thread is None
+            assert eng._ring is None
+            assert eng._lock_state is leftover_state
+            assert eng._lock_dec is leftover_dec
+            assert eng._sweep_i == 1
+            assert src.opened is True
+            assert src.close_calls == 0
+            assert src.open_calls == 1
+            assert src.read_calls == 0
+            assert src.read_n == []
+            assert src.set_gain_calls == 0
+            assert src.gain == 15.0
+            assert src.bias is True
+            assert src.set_bias_tee_calls == 0
+            assert src.set_center_freq_calls == 0
+            assert src.set_sample_rate_calls == 0
+            assert src.set_sample_rate_hz == []
+            assert src.sample_rate == fs
+            assert src.retune_calls == 2
+            assert src.retune_hz == [5800e6, 5810e6]
+            assert src.retune_n == [ten_ms, need]
+            assert src._fc == 5810e6
+            assert eng._lock_tuned is None
+            assert eng._lock_n == 1
+            assert eng._reader_err is None
+            assert not eng._stop.is_set()
+            texts = _notice_texts(eng)
+            assert all("спершу стань на канал" not in t for t in texts)
+            assert all("запис:" not in t for t in texts)
+        finally:
+            eng._start_reader = orig_start_reader
+            eng._stop_reader = orig_stop_reader
+    finally:
+        eng._stop_reader()
+        assert start_reader_calls == []
+        assert stop_reader_calls == []
+        assert thread_ctors_after == []
+        assert thread_starts_after == []
+        assert event_ctors_after == []
+        assert ring_ctors_after == []
+        assert decode_state_ctors_after == []
+        assert eng._rec is None
+        assert src.close_calls == 0
+        assert src.open_calls == 1
+        assert src.opened is True
+        assert src.retune_calls == 2
